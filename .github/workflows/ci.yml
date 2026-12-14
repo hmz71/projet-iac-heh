@@ -87,6 +87,7 @@ jobs:
       - name: Checkov security scan
         # pipefail (par défaut sous bash) : le job échoue si Checkov trouve une règle en échec
         run: |
+          set -o pipefail
           checkov -d ${{ matrix.dir }} --framework terraform --compact --quiet -o cli \
             | tee checkov-${{ matrix.name }}.txt
       - name: Sauvegarder le rapport Checkov
