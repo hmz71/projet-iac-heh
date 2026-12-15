@@ -1,0 +1,38 @@
+# Pipeline CD : à chaque fusion sur main, déploie l'infrastructure.
+# Ordre : network puis application (l'application lit le state du network).
+# dev et staging : automatique. prod : approbation manuelle (dans deploy-component.yml).
+name: CD Terraform
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".github/workflows/cd.yml"
+      - ".github/workflows/deploy-component.yml"
+  workflow_dispatch: # permet aussi de relancer un déploiement à la main
+
+# Un seul déploiement à la fois, jamais annulé en plein apply
+concurrency:
+  group: cd-terraform
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write # l'approbation de prod ouvre une issue
+
+jobs:
+  network-dev:
+    uses: ./.github/workflows/deploy-component.yml
+    with:
+      environment: dev
+      component: network
+    secrets: inherit
+
+  application-dev:
+    needs: network-dev
+    uses: ./.github/workflows/deploy-component.yml
+    with:
+      environment: dev
+      component: application
+    secrets: inherit

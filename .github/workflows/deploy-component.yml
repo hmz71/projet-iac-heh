@@ -1,0 +1,124 @@
+# Workflow réutilisable : déploie UN composant (network ou application) d'UN environnement.
+# Appelé par cd.yml. Étapes : init -> plan enregistré -> plan lisible + artefact
+# -> (prod uniquement) approbation manuelle -> apply du plan enregistré -> outputs.
+name: Déployer un composant
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "dev, staging ou prod"
+        required: true
+        type: string
+      component:
+        description: "network ou application"
+        required: true
+        type: string
+
+env:
+  TF_VERSION: "1.17.2"
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  deploy:
+    name: ${{ inputs.component }} (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/environments/${{ inputs.environment }}/${{ inputs.component }}
+    steps:
+      # 1. Récupérer le code fusionné sur main
+      - uses: actions/checkout@v4
+
+      # 2. Identifiants AWS (temporaires du Learner Lab, via les secrets GitHub)
+      - name: Configurer les identifiants AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      # 3. Installer Terraform
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # sortie brute, pour écrire le plan dans un fichier
+
+      # 4. Initialiser (backend S3 de l'environnement)
+      - name: terraform init
+        run: terraform init -input=false -no-color
+
+      # 5. Générer le plan et l'ENREGISTRER dans un fichier
+      - name: terraform plan -out
+        run: terraform plan -input=false -no-color -out=tfplan
+
+      # 6. Présenter le plan de façon lisible dans le résumé du job
+      - name: Plan dans le résumé du job
+        run: |
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "## Plan : ${{ inputs.component }} (${{ inputs.environment }})"
+            echo "Commit : \`${{ github.sha }}\` – exécution : [#${{ github.run_number }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+            echo '<details><summary>Voir le plan</summary>'
+            echo ''
+            echo '```terraform'
+            cat plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # 7. Conserver le plan comme artefact (trace de ce qui va être déployé)
+      - name: Sauvegarder le plan (artefact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ inputs.environment }}-${{ inputs.component }}-${{ github.run_number }}
+          path: |
+            terraform/environments/${{ inputs.environment }}/${{ inputs.component }}/tfplan
+            terraform/environments/${{ inputs.environment }}/${{ inputs.component }}/plan.txt
+          retention-days: 7 # un plan peut contenir des valeurs sensibles : durée limitée
+
+      # 8. Prod uniquement : pause jusqu'à l'approbation manuelle
+      - name: Approbation manuelle (prod)
+        if: inputs.environment == 'prod'
+        uses: trstringer/manual-approval@v1
+        timeout-minutes: 30 # sans réponse en 30 min, le workflow échoue
+        with:
+          secret: ${{ github.token }}
+          approvers: hmz71
+          minimum-approvals: 1
+          issue-title: "Déploiement ${{ inputs.component }} en ${{ inputs.environment }} – commit ${{ github.sha }}"
+          issue-body: |
+            Un déploiement attend votre approbation.
+
+            - Environnement : **${{ inputs.environment }}**
+            - Composant : **${{ inputs.component }}**
+            - Commit : ${{ github.sha }}
+            - Exécution et plan : ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+              (le plan est dans le résumé du job et en artefact)
+
+            Répondez **approve** pour déployer ou **deny** pour refuser.
+          exclude-workflow-initiator-as-approver: false
+          fail-on-denial: true
+
+      # 9. Appliquer EXACTEMENT le plan enregistré (pas un nouveau plan)
+      - name: terraform apply tfplan
+        run: terraform apply -input=false -no-color tfplan
+
+      # 10. Vérifier et conserver les informations du déploiement
+      - name: Outputs dans le résumé du job
+        run: |
+          terraform output -json > outputs.json
+          {
+            echo "## Déployé : ${{ inputs.component }} (${{ inputs.environment }})"
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sauvegarder les outputs (artefact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: outputs-${{ inputs.environment }}-${{ inputs.component }}-${{ github.run_number }}
+          path: terraform/environments/${{ inputs.environment }}/${{ inputs.component }}/outputs.json
+          retention-days: 30
