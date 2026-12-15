@@ -3,12 +3,18 @@ provider "aws" {
 }
 
 resource "aws_vpc" "main" {
+  #checkov:skip=CKV2_AWS_11:Flow logs non requis par le projet (cout CloudWatch et role IAM impossible dans le Learner Lab)
   cidr_block           = var.vpc_cidr
   enable_dns_hostnames = true
 
   tags = {
     Name = "${var.project}-${var.env}"
   }
+}
+
+# Le security group par defaut du VPC ne laisse rien passer (aucune regle)
+resource "aws_default_security_group" "default" {
+  vpc_id = aws_vpc.main.id
 }
 
 resource "aws_internet_gateway" "main" {
@@ -20,6 +26,7 @@ resource "aws_internet_gateway" "main" {
 }
 
 resource "aws_subnet" "public" {
+  #checkov:skip=CKV_AWS_130:Sous-reseaux publics, l'EC2 Nginx a besoin d'une IP publique pour etre joignable
   count                   = 2
   vpc_id                  = aws_vpc.main.id
   cidr_block              = cidrsubnet(var.vpc_cidr, 8, 101 + count.index)
@@ -30,6 +37,7 @@ resource "aws_subnet" "public" {
     Name = "${var.project}-${var.env}-public-${count.index + 1}"
   }
 }
+
 resource "aws_subnet" "private" {
   count                   = 2
   vpc_id                  = aws_vpc.main.id
@@ -41,6 +49,7 @@ resource "aws_subnet" "private" {
     Name = "${var.project}-${var.env}-private-${count.index + 1}"
   }
 }
+
 resource "aws_route_table" "public" {
   vpc_id = aws_vpc.main.id
 
