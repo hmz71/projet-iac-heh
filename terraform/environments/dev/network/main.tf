@@ -56,3 +56,4 @@ moved {
   from = aws_route_table_association.private
   to   = module.network.aws_route_table_association.private
 }
+# Fiche 5 - scenario 2 : network + application dev ensemble
