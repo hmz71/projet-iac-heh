@@ -1,6 +1,7 @@
-# Pipeline CI Terraform : valide, sécurise, estime et planifie chaque Pull Request.
-# Plan validé : 4 jobs de contrôle en parallèle (matrice network/application),
-# puis plan + commentaire PR, puis synthèse alls-green.
+# Pipeline CI Terraform : à chaque Pull Request, vérifie le format, la validité,
+# la sécurité, le coût et le plan de chaque composant.
+# 2 jobs : "ci" (matrice network / application, étapes à la suite)
+#          puis "ci-ok" (vert seulement si tout le job ci est vert).
 name: CI Terraform
 
 on:
@@ -20,9 +21,9 @@ env:
   TF_IN_AUTOMATION: "true"
 
 jobs:
-  # ---------- Phase 1 : valider, tester, sécuriser, coûts ----------
-  fmt:
-    name: fmt (${{ matrix.name }})
+  # ---------- Job 1 : toutes les vérifications, une fois par composant ----------
+  ci:
+    name: ci (${{ matrix.name }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false # un échec sur network n'annule pas application
@@ -32,96 +33,75 @@ jobs:
             dir: terraform/environments/dev/network
           - name: application
             dir: terraform/environments/dev/application
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-      - name: terraform fmt -check
-        # le composant + le module qu'il utilise
-        run: terraform fmt -check -recursive -diff ${{ matrix.dir }} terraform/modules
-
-  validate:
-    name: validate (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: network
-            dir: terraform/environments/dev/network
-          - name: application
-            dir: terraform/environments/dev/application
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
     steps:
+      # 1. Récupérer le code de la PR
       - uses: actions/checkout@v4
+
+      # 2. Identifiants AWS (temporaires du Learner Lab, uniquement via les secrets GitHub)
+      - name: Configurer les identifiants AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+
+      # 3. Installer les outils
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: ${{ env.TF_VERSION }}
-      - name: terraform init (sans backend)
-        # pas besoin d'AWS ni du state pour valider la syntaxe
-        run: terraform init -backend=false -input=false
-      - name: terraform validate
-        run: terraform validate -no-color
-
-  checkov:
-    name: checkov (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: network
-            dir: terraform/environments/dev/network
-          - name: application
-            dir: terraform/environments/dev/application
-    steps:
-      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Installer Checkov
         run: pip install --quiet checkov
-      - name: Checkov security scan
-        # pipefail (par défaut sous bash) : le job échoue si Checkov trouve une règle en échec
-        run: |
-          set -o pipefail
-          checkov -d ${{ matrix.dir }} --framework terraform --compact --quiet -o cli \
-            | tee checkov-${{ matrix.name }}.txt
-      - name: Sauvegarder le rapport Checkov
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: checkov-${{ matrix.name }}
-          path: checkov-${{ matrix.name }}.txt
-          if-no-files-found: ignore
-
-  infracost:
-    name: infracost (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: network
-            dir: terraform/environments/dev/network
-          - name: application
-            dir: terraform/environments/dev/application
-    steps:
-      - uses: actions/checkout@v4
       - uses: infracost/actions/setup@v3
         with:
           api-key: ${{ secrets.INFRACOST_API_KEY }}
-      - name: Infracost breakdown
+
+      # Chaque contrôle a continue-on-error : s'il échoue, on continue
+      # pour avoir le rapport complet. Le job est mis en échec à la fin.
+
+      # 4. Format
+      - name: terraform fmt -check
+        id: fmt
+        continue-on-error: true
+        working-directory: .
+        run: terraform fmt -check -recursive -diff ${{ matrix.dir }} terraform/modules
+
+      # 5. Init (un seul init, avec le vrai backend S3)
+      - name: terraform init
+        id: init
+        continue-on-error: true
+        run: terraform init -input=false -no-color
+
+      # 6. Validate
+      - name: terraform validate
+        id: validate
+        if: steps.init.outcome == 'success'
+        continue-on-error: true
+        run: terraform validate -no-color
+
+      # 7. Sécurité
+      - name: Checkov security scan
+        id: checkov
+        continue-on-error: true
         run: |
-          infracost breakdown --path ${{ matrix.dir }} \
+          set -o pipefail
+          checkov -d . --framework terraform --compact --quiet -o cli \
+            | tee /tmp/checkov.txt
+
+      # 8. Coût
+      - name: Infracost breakdown + commentaire
+        id: infracost
+        continue-on-error: true
+        run: |
+          infracost breakdown --path . \
             --terraform-var-file terraform.tfvars \
             --format json --out-file /tmp/infracost.json
-          infracost output --path /tmp/infracost.json --format table
-      - name: Commentaire de coût sur la PR
-        run: |
           infracost comment github --path /tmp/infracost.json \
             --repo ${{ github.repository }} \
             --github-token ${{ github.token }} \
@@ -129,53 +109,14 @@ jobs:
             --tag ${{ matrix.name }} \
             --behavior update
 
-  # ---------- Phase 2 : planifier et commenter la PR ----------
-  plan:
-    name: plan (${{ matrix.name }})
-    runs-on: ubuntu-latest
-    needs: [fmt, validate, checkov, infracost]
-    if: always() # on planifie et on commente même si la phase 1 a échoué
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: network
-            dir: terraform/environments/dev/network
-          - name: application
-            dir: terraform/environments/dev/application
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    env:
-      # identifiants temporaires du Learner Lab, uniquement via les secrets GitHub
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-      AWS_REGION: us-east-1
-    steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-
-      - name: terraform init
-        id: init
-        continue-on-error: true
-        run: terraform init -input=false -no-color
-
+      # 9. Plan
       - name: terraform plan
         id: plan
         if: steps.init.outcome == 'success'
         continue-on-error: true
         run: terraform plan -input=false -no-color
 
-      - name: Récupérer le rapport Checkov
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: checkov-${{ matrix.name }}
-          path: ${{ github.workspace }}/checkov
-
+      # 10. Commentaire de synthèse sur la PR (toujours)
       - name: Commentaire PR
         if: always()
         uses: actions/github-script@v7
@@ -189,7 +130,7 @@ jobs:
             const icon = (r) => r === 'success' ? '✅ success' : (r === 'skipped' ? '⏭️ skipped' : `❌ ${r}`);
 
             let checkov = '';
-            try { checkov = fs.readFileSync('${{ github.workspace }}/checkov/checkov-${{ matrix.name }}.txt', 'utf8'); } catch (e) {}
+            try { checkov = fs.readFileSync('/tmp/checkov.txt', 'utf8'); } catch (e) {}
             const failed = checkov.split('\n').filter(l => l.includes('FAILED for resource') || l.startsWith('Check: ')).join('\n');
 
             let plan = process.env.PLAN || 'Plan non disponible (voir les journaux du job).';
@@ -200,11 +141,11 @@ jobs:
 
             | Étape | Résultat |
             |---|---|
-            | Terraform Format and Style | ${icon('${{ needs.fmt.result }}')} |
+            | Terraform Format and Style | ${icon('${{ steps.fmt.outcome }}')} |
             | Terraform Initialization | ${icon('${{ steps.init.outcome }}')} |
-            | Terraform Validation | ${icon('${{ needs.validate.result }}')} |
-            | Checkov security scan | ${icon('${{ needs.checkov.result }}')} |
-            | Infracost | ${icon('${{ needs.infracost.result }}')} |
+            | Terraform Validation | ${icon('${{ steps.validate.outcome }}')} |
+            | Checkov security scan | ${icon('${{ steps.checkov.outcome }}')} |
+            | Infracost | ${icon('${{ steps.infracost.outcome }}')} |
             | Terraform Plan | ${icon('${{ steps.plan.outcome }}')} |
 
             **Règles Checkov en échec :**
@@ -235,18 +176,22 @@ jobs:
               });
             }
 
-      - name: Échec du job si une étape a échoué
-        # le commentaire est publié, mais le job reste rouge pour bloquer la fusion
-        if: steps.init.outcome != 'success' || steps.plan.outcome != 'success'
+      # 11. Le commentaire est publié, mais le job devient rouge si un contrôle a échoué
+      - name: Échec si une étape a échoué
+        if: >-
+          steps.fmt.outcome != 'success' || steps.init.outcome != 'success' ||
+          steps.validate.outcome != 'success' || steps.checkov.outcome != 'success' ||
+          steps.infracost.outcome != 'success' || steps.plan.outcome != 'success'
         run: |
-          echo "init: ${{ steps.init.outcome }} / plan: ${{ steps.plan.outcome }}"
+          echo "fmt=${{ steps.fmt.outcome }} init=${{ steps.init.outcome }} validate=${{ steps.validate.outcome }}"
+          echo "checkov=${{ steps.checkov.outcome }} infracost=${{ steps.infracost.outcome }} plan=${{ steps.plan.outcome }}"
           exit 1
 
-  # ---------- Synthèse : un seul statut pour la protection de main ----------
+  # ---------- Job 2 : un seul statut pour la protection de main ----------
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
-    needs: [fmt, validate, checkov, infracost, plan]
+    needs: [ci]
     if: always() # un job ignoré compterait comme réussi : on l'exécute toujours
     steps:
       - name: Tous les jobs sont-ils verts ?
