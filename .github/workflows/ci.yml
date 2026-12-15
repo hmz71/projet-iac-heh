@@ -9,7 +9,7 @@ on:
     branches: [main]
     paths:
       - "terraform/**"
-      - ".github/workflows/ci.yml"
+      - ".github/workflows/**"
 
 # Moindre privilège : lire le code et commenter la PR, rien de plus.
 permissions:
