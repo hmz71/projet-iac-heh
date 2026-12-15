@@ -36,3 +36,10 @@ jobs:
       environment: dev
       component: application
     secrets: inherit
+
+  network-staging:
+    uses: ./.github/workflows/deploy-component.yml
+    with:
+      environment: staging
+      component: network
+    secrets: inherit
