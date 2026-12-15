@@ -4,10 +4,16 @@ provider "aws" {
 
 data "terraform_remote_state" "network" {
   backend = "s3"
+
   config = {
     bucket = var.state_bucket
     key    = "network/terraform.tfstate"
     region = var.region
+  }
+
+  defaults = {
+    vpc_id            = "vpc-pas-encore-deploye"
+    public_subnet_ids = ["subnet-pas-encore-deploye"]
   }
 }
 
