@@ -29,10 +29,14 @@ jobs:
       fail-fast: false # un échec sur network n'annule pas application
       matrix:
         include:
-          - name: network
+          - name: dev-network
             dir: terraform/environments/dev/network
-          - name: application
+          - name: dev-application
             dir: terraform/environments/dev/application
+          - name: staging-network
+            dir: terraform/environments/staging/network
+          - name: staging-application
+            dir: terraform/environments/staging/application
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
