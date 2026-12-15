@@ -35,6 +35,8 @@ jobs:
             dir: terraform/environments/dev/application
           - name: staging-network
             dir: terraform/environments/staging/network
+          - name: staging-application
+            dir: terraform/environments/staging/application
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
