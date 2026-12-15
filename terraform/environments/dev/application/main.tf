@@ -21,3 +21,4 @@ module "application" {
   vpc_id        = data.terraform_remote_state.network.outputs.vpc_id
   subnet_id     = data.terraform_remote_state.network.outputs.public_subnet_ids[0]
 }
+# Fiche 5 - scenario 1 : changement application dev uniquement
