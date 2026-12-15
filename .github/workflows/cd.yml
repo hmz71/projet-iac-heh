@@ -43,3 +43,11 @@ jobs:
       environment: staging
       component: network
     secrets: inherit
+
+  application-staging:
+    needs: network-staging
+    uses: ./.github/workflows/deploy-component.yml
+    with:
+      environment: staging
+      component: application
+    secrets: inherit
