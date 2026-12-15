@@ -1,0 +1,74 @@
+# Workflow réutilisable : détecte les composants Terraform modifiés.
+# Règle (unité de déploiement) : un dossier terraform/environments/<env>/<composant>/
+# qui contient au moins un fichier .tf. Chaque unité a son propre state.
+# Inspiré de « The only Terraform pipeline you will ever need » (Zencore), adapté.
+name: Détecter les composants
+
+on:
+  workflow_call:
+    outputs:
+      network:
+        description: "Composants network modifiés (vague 1), tableau JSON"
+        value: ${{ jobs.detect.outputs.network }}
+      application:
+        description: "Autres composants modifiés (vague 2), tableau JSON"
+        value: ${{ jobs.detect.outputs.application }}
+      network_envs:
+        description: "Environnements dont le network est traité dans cette exécution"
+        value: ${{ jobs.detect.outputs.network_envs }}
+
+jobs:
+  detect:
+    name: Composants modifiés
+    runs-on: ubuntu-latest
+    outputs:
+      network: ${{ steps.list.outputs.network }}
+      application: ${{ steps.list.outputs.application }}
+      network_envs: ${{ steps.list.outputs.network_envs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tout l'historique, pour pouvoir comparer deux commits
+
+      - name: Lister les composants modifiés
+        id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          # 1. Les fichiers modifiés
+          case "$EVENT" in
+            pull_request) files=$(git diff --name-only "$PR_BASE...$PR_HEAD") ;;   # ce que la PR change
+            push)         files=$(git diff --name-only "$PUSH_BEFORE" "$PUSH_AFTER") ;; # ce que le merge a apporté
+            *)            files=$(find terraform/environments -name '*.tf') ;;        # lancement manuel : tout
+          esac
+          echo "Fichiers modifiés :"; echo "$files"
+
+          # 2. On ne garde que terraform/environments/<env>/<composant>, sans doublon,
+          #    et seulement si le dossier contient encore des .tf (un module modifié est ignoré)
+          dirs=$(echo "$files" | grep -E '^terraform/environments/[^/]+/[^/]+/' | cut -d/ -f1-4 | sort -u || true)
+          json='[]'
+          for d in $dirs; do
+            if ls "$d"/*.tf >/dev/null 2>&1; then
+              env=$(echo "$d" | cut -d/ -f3)
+              comp=$(echo "$d" | cut -d/ -f4)
+              json=$(echo "$json" | jq -c --arg d "$d" --arg e "$env" --arg c "$comp" \
+                '. + [{dir: $d, environment: $e, component: $c, id: ($e + "-" + $c)}]')
+            fi
+          done
+          echo "Composants détectés : $json"
+
+          # 3. Deux vagues : network d'abord, le reste (application) ensuite
+          echo "network=$(echo "$json" | jq -c '[.[] | select(.component == "network")]')" >> "$GITHUB_OUTPUT"
+          echo "application=$(echo "$json" | jq -c '[.[] | select(.component != "network")]')" >> "$GITHUB_OUTPUT"
+          echo "network_envs=$(echo "$json" | jq -c '[.[] | select(.component == "network") | .environment]')" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Composants détectés"
+            echo '```json'
+            echo "$json" | jq .
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

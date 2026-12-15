@@ -1,5 +1,5 @@
 # Workflow réutilisable : déploie UN composant (network ou application) d'UN environnement.
-# Appelé par cd.yml. Étapes : init -> plan enregistré -> plan lisible + artefact
+# Appelé par cd.yml, une fois par composant détecté (matrice). Étapes : init -> plan enregistré -> plan lisible + artefact
 # -> (prod uniquement) approbation manuelle -> apply du plan enregistré -> outputs.
 name: Déployer un composant
 
@@ -14,6 +14,11 @@ on:
         description: "network ou application"
         required: true
         type: string
+      wait_network:
+        description: "true si le network du même environnement est aussi déployé dans cette exécution"
+        required: false
+        type: boolean
+        default: false
 
 env:
   TF_VERSION: "1.17.2"
@@ -27,6 +32,25 @@ jobs:
       run:
         working-directory: terraform/environments/${{ inputs.environment }}/${{ inputs.component }}
     steps:
+      # 0. Ordre network -> application : si le network du même environnement a échoué,
+      #    ce composant n'est pas déployé (toutes les étapes suivantes sont sautées).
+      - name: Récupérer le feu vert du network
+        id: netok
+        if: inputs.wait_network
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: network-ok-${{ inputs.environment }}
+          path: ${{ runner.temp }}/netok
+      - name: Network du même environnement réussi ?
+        working-directory: .
+        run: |
+          if [ "${{ inputs.wait_network }}" = "true" ] && [ "${{ steps.netok.outcome }}" != "success" ]; then
+            echo "::error::Le network de ${{ inputs.environment }} a échoué : ${{ inputs.component }} n'est pas déployé."
+            exit 1
+          fi
+          echo "OK"
+
       # 1. Récupérer le code fusionné sur main
       - uses: actions/checkout@v4
 
@@ -122,3 +146,16 @@ jobs:
           name: outputs-${{ inputs.environment }}-${{ inputs.component }}-${{ github.run_number }}
           path: terraform/environments/${{ inputs.environment }}/${{ inputs.component }}/outputs.json
           retention-days: 30
+
+      # 11. Feu vert pour l'application du même environnement
+      - name: Feu vert network
+        if: inputs.component == 'network'
+        working-directory: .
+        run: echo ok > "$RUNNER_TEMP/network-ok.txt"
+      - name: Publier le feu vert network
+        if: inputs.component == 'network'
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-ok-${{ inputs.environment }}
+          path: ${{ runner.temp }}/network-ok.txt
+          retention-days: 1
