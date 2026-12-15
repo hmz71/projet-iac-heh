@@ -1,204 +1,60 @@
-# Pipeline CI Terraform : à chaque Pull Request, vérifie le format, la validité,
-# la sécurité, le coût et le plan de chaque composant.
-# 2 jobs : "ci" (matrice network / application, étapes à la suite)
-#          puis "ci-ok" (vert seulement si tout le job ci est vert).
+# CI dynamique : à chaque Pull Request, ne vérifie que les composants modifiés.
+# Aucune liste d'environnements en dur : ajouter un dossier suffit.
+# Inspiré de « The only Terraform pipeline you will ever need » (Zencore), adapté.
 name: CI Terraform
 
 on:
   pull_request:
     branches: [main]
-    paths:
-      - "terraform/**"
-      - ".github/workflows/**"
 
-# Moindre privilège : lire le code et commenter la PR, rien de plus.
 permissions:
   contents: read
   pull-requests: write
 
-env:
-  TF_VERSION: "1.17.2"
-  TF_IN_AUTOMATION: "true"
-
 jobs:
-  # ---------- Job 1 : toutes les vérifications, une fois par composant ----------
-  ci:
-    name: ci (${{ matrix.name }})
-    runs-on: ubuntu-latest
+  detect:
+    uses: ./.github/workflows/detect-components.yml
+
+  # Vague 1 : tous les network modifiés, en parallèle (environnements indépendants)
+  network:
+    name: ${{ matrix.id }}
+    needs: detect
+    if: needs.detect.outputs.network != '[]'
     strategy:
-      fail-fast: false # un échec sur network n'annule pas application
+      fail-fast: false
       matrix:
-        include:
-          - name: dev-network
-            dir: terraform/environments/dev/network
-          - name: dev-application
-            dir: terraform/environments/dev/application
-          - name: staging-network
-            dir: terraform/environments/staging/network
-          - name: staging-application
-            dir: terraform/environments/staging/application
-    defaults:
-      run:
-        working-directory: ${{ matrix.dir }}
-    steps:
-      # 1. Récupérer le code de la PR
-      - uses: actions/checkout@v4
+        include: ${{ fromJson(needs.detect.outputs.network) }}
+    uses: ./.github/workflows/ci-component.yml
+    with:
+      environment: ${{ matrix.environment }}
+      component: ${{ matrix.component }}
+    secrets: inherit
 
-      # 2. Identifiants AWS (temporaires du Learner Lab, uniquement via les secrets GitHub)
-      - name: Configurer les identifiants AWS
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
-          aws-region: us-east-1
+  # Vague 2 : les applications, après les network. always() : un network en échec
+  # dans un environnement ne bloque pas les applications des autres environnements.
+  application:
+    name: ${{ matrix.id }}
+    needs: [detect, network]
+    if: always() && needs.detect.result == 'success' && needs.detect.outputs.application != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.detect.outputs.application) }}
+    uses: ./.github/workflows/ci-component.yml
+    with:
+      environment: ${{ matrix.environment }}
+      component: ${{ matrix.component }}
+      wait_network: ${{ contains(fromJson(needs.detect.outputs.network_envs), matrix.environment) }}
+    secrets: inherit
 
-      # 3. Installer les outils
-      - uses: hashicorp/setup-terraform@v3
-        with:
-          terraform_version: ${{ env.TF_VERSION }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Installer Checkov
-        run: pip install --quiet checkov
-      - uses: infracost/actions/setup@v3
-        with:
-          api-key: ${{ secrets.INFRACOST_API_KEY }}
-
-      # Chaque contrôle a continue-on-error : s'il échoue, on continue
-      # pour avoir le rapport complet. Le job est mis en échec à la fin.
-
-      # 4. Format
-      - name: terraform fmt -check
-        id: fmt
-        continue-on-error: true
-        working-directory: .
-        run: terraform fmt -check -recursive -diff ${{ matrix.dir }} terraform/modules
-
-      # 5. Init (un seul init, avec le vrai backend S3)
-      - name: terraform init
-        id: init
-        continue-on-error: true
-        run: terraform init -input=false -no-color
-
-      # 6. Validate
-      - name: terraform validate
-        id: validate
-        if: steps.init.outcome == 'success'
-        continue-on-error: true
-        run: terraform validate -no-color
-
-      # 7. Sécurité
-      - name: Checkov security scan
-        id: checkov
-        continue-on-error: true
-        run: |
-          set -o pipefail
-          checkov -d . --framework terraform --compact --quiet -o cli \
-            | tee /tmp/checkov.txt
-
-      # 8. Coût
-      - name: Infracost breakdown + commentaire
-        id: infracost
-        continue-on-error: true
-        run: |
-          infracost breakdown --path . \
-            --terraform-var-file terraform.tfvars \
-            --format json --out-file /tmp/infracost.json
-          infracost comment github --path /tmp/infracost.json \
-            --repo ${{ github.repository }} \
-            --github-token ${{ github.token }} \
-            --pull-request ${{ github.event.pull_request.number }} \
-            --tag ${{ matrix.name }} \
-            --behavior update
-
-      # 9. Plan
-      - name: terraform plan
-        id: plan
-        if: steps.init.outcome == 'success'
-        continue-on-error: true
-        run: terraform plan -input=false -no-color
-
-      # 10. Commentaire de synthèse sur la PR (toujours)
-      - name: Commentaire PR
-        if: always()
-        uses: actions/github-script@v7
-        env:
-          PLAN: ${{ steps.plan.outputs.stdout || steps.plan.outputs.stderr || steps.init.outputs.stderr }}
-        with:
-          script: |
-            const fs = require('fs');
-            const component = '${{ matrix.dir }}';
-            const marker = `<!-- ci-terraform:${component} -->`;
-            const icon = (r) => r === 'success' ? '✅ success' : (r === 'skipped' ? '⏭️ skipped' : `❌ ${r}`);
-
-            let checkov = '';
-            try { checkov = fs.readFileSync('/tmp/checkov.txt', 'utf8'); } catch (e) {}
-            const failed = checkov.split('\n').filter(l => l.includes('FAILED for resource') || l.startsWith('Check: ')).join('\n');
-
-            let plan = process.env.PLAN || 'Plan non disponible (voir les journaux du job).';
-            if (plan.length > 60000) plan = plan.slice(0, 60000) + '\n... (tronqué)';
-
-            const body = `${marker}
-            ## CI results for: \`${component}\`
-
-            | Étape | Résultat |
-            |---|---|
-            | Terraform Format and Style | ${icon('${{ steps.fmt.outcome }}')} |
-            | Terraform Initialization | ${icon('${{ steps.init.outcome }}')} |
-            | Terraform Validation | ${icon('${{ steps.validate.outcome }}')} |
-            | Checkov security scan | ${icon('${{ steps.checkov.outcome }}')} |
-            | Infracost | ${icon('${{ steps.infracost.outcome }}')} |
-            | Terraform Plan | ${icon('${{ steps.plan.outcome }}')} |
-
-            **Règles Checkov en échec :**
-            ${failed ? '```\n' + failed + '\n```' : 'aucune'}
-
-            <details><summary>Show Plan</summary>
-
-            \`\`\`terraform
-            ${plan}
-            \`\`\`
-
-            </details>
-
-            *Déclenché par @${{ github.actor }}, commit ${{ github.event.pull_request.head.sha }}*`
-              .split('\n').map(l => l.replace(/^            /, '')).join('\n');
-
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number,
-            });
-            const existing = comments.find(c => c.body && c.body.includes(marker));
-            if (existing) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body,
-              });
-            }
-
-      # 11. Le commentaire est publié, mais le job devient rouge si un contrôle a échoué
-      - name: Échec si une étape a échoué
-        if: >-
-          steps.fmt.outcome != 'success' || steps.init.outcome != 'success' ||
-          steps.validate.outcome != 'success' || steps.checkov.outcome != 'success' ||
-          steps.infracost.outcome != 'success' || steps.plan.outcome != 'success'
-        run: |
-          echo "fmt=${{ steps.fmt.outcome }} init=${{ steps.init.outcome }} validate=${{ steps.validate.outcome }}"
-          echo "checkov=${{ steps.checkov.outcome }} infracost=${{ steps.infracost.outcome }} plan=${{ steps.plan.outcome }}"
-          exit 1
-
-  # ---------- Job 2 : un seul statut pour la protection de main ----------
+  # Synthèse : seul statut exigé sur main. Les vagues sautées (rien de modifié) sont autorisées.
   ci-ok:
     name: ci-ok
     runs-on: ubuntu-latest
-    needs: [ci]
-    if: always() # un job ignoré compterait comme réussi : on l'exécute toujours
+    needs: [detect, network, application]
+    if: always()
     steps:
-      - name: Tous les jobs sont-ils verts ?
-        uses: re-actors/alls-green@release/v1
+      - uses: re-actors/alls-green@release/v1
         with:
+          allowed-skips: network, application
           jobs: ${{ toJSON(needs) }}

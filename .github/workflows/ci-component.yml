@@ -1,0 +1,211 @@
+# Workflow réutilisable : CI complète (fiche 3) pour UN composant.
+# Appelé par ci.yml, une fois par composant détecté (matrice).
+name: CI d'un composant
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      component:
+        required: true
+        type: string
+      wait_network:
+        description: "true si le network du même environnement est aussi traité dans cette exécution"
+        required: false
+        type: boolean
+        default: false
+
+env:
+  TF_VERSION: "1.17.2"
+  TF_IN_AUTOMATION: "true"
+  DIR: terraform/environments/${{ inputs.environment }}/${{ inputs.component }}
+
+jobs:
+  ci:
+    name: ci
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/environments/${{ inputs.environment }}/${{ inputs.component }}
+    steps:
+      # 0. Ordre network -> application : si le network du même environnement
+      #    a échoué, ce composant n'est pas traité (toutes les étapes suivantes sont sautées).
+      - name: Récupérer le feu vert du network
+        id: netok
+        if: inputs.wait_network
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: network-ok-${{ inputs.environment }}
+          path: ${{ runner.temp }}/netok
+      - name: Network du même environnement réussi ?
+        working-directory: .
+        run: |
+          if [ "${{ inputs.wait_network }}" = "true" ] && [ "${{ steps.netok.outcome }}" != "success" ]; then
+            echo "::error::Le network de ${{ inputs.environment }} a échoué : ${{ inputs.component }} n'est pas traité."
+            exit 1
+          fi
+          echo "OK"
+
+      # 1. Code et outils
+      - uses: actions/checkout@v4
+      - name: Configurer les identifiants AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false # sorties brutes, écrites dans des fichiers
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Installer Checkov
+        working-directory: .
+        run: pip install --quiet checkov
+      - uses: infracost/actions/setup@v3
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      # 2. Contrôles : chacun continue en cas d'échec, le job échoue à la fin
+      - name: terraform fmt -check
+        id: fmt
+        continue-on-error: true
+        working-directory: .
+        run: terraform fmt -check -recursive -diff "$DIR" terraform/modules
+
+      - name: terraform init
+        id: init
+        continue-on-error: true
+        run: terraform init -input=false -no-color 2>&1 | tee "$RUNNER_TEMP/init.log"
+
+      - name: terraform validate
+        id: validate
+        if: steps.init.outcome == 'success'
+        continue-on-error: true
+        run: terraform validate -no-color
+
+      - name: Checkov security scan
+        id: checkov
+        continue-on-error: true
+        run: |
+          checkov -d . --framework terraform --compact --quiet -o cli \
+            | tee "$RUNNER_TEMP/checkov.txt"
+
+      # Infracost sur tous les composants : network (NAT Gateway, IP) comme
+      # application (EC2) contiennent des ressources payantes.
+      - name: Infracost
+        id: infracost
+        continue-on-error: true
+        run: |
+          infracost breakdown --path . --terraform-var-file terraform.tfvars \
+            --format json --out-file "$RUNNER_TEMP/infracost.json"
+          infracost comment github --path "$RUNNER_TEMP/infracost.json" \
+            --repo ${{ github.repository }} \
+            --github-token ${{ github.token }} \
+            --pull-request ${{ github.event.pull_request.number }} \
+            --tag ${{ inputs.environment }}-${{ inputs.component }} \
+            --behavior update
+
+      - name: terraform plan
+        id: plan
+        if: steps.init.outcome == 'success'
+        continue-on-error: true
+        run: |
+          set +e
+          terraform plan -input=false -no-color > "$RUNNER_TEMP/plan.log" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/plan.log"
+          # Cas d'un environnement tout neuf : le network est dans la même PR mais
+          # pas encore déployé, donc son state n'existe pas. Ce n'est pas une erreur :
+          # le CD déploiera le network puis fera ce plan.
+          if [ $rc -ne 0 ] && [ "${{ inputs.wait_network }}" = "true" ] \
+             && grep -q "Unable to find remote state" "$RUNNER_TEMP/plan.log"; then
+            echo "pending=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Network de ${{ inputs.environment }} pas encore déployé : ce plan sera fait par le CD juste après le network."
+            exit 0
+          fi
+          exit $rc
+
+      # 3. Commentaire PR (toujours, même si une étape a échoué)
+      - name: Commentaire PR
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const tmp = process.env.RUNNER_TEMP;
+            const read = (f) => { try { return fs.readFileSync(`${tmp}/${f}`, 'utf8'); } catch (e) { return ''; } };
+            const component = process.env.DIR;
+            const marker = `<!-- ci-terraform:${component} -->`;
+            const icon = (r) => r === 'success' ? '✅ success' : (r === 'skipped' || r === '' ? '⏭️ skipped' : `❌ ${r}`);
+
+            const failed = read('checkov.txt').split('\n').filter(l => l.includes('FAILED for resource') || l.startsWith('Check: ')).join('\n');
+            const pending = '${{ steps.plan.outputs.pending }}' === 'true';
+            let plan = read('plan.log') || read('init.log') || 'Plan non disponible (voir les journaux du job).';
+            if (plan.length > 60000) plan = plan.slice(0, 60000) + '\n... (tronqué)';
+
+            const body = `${marker}
+            ## CI results for: \`${component}\`
+
+            | Étape | Résultat |
+            |---|---|
+            | Terraform Format and Style | ${icon('${{ steps.fmt.outcome }}')} |
+            | Terraform Initialization | ${icon('${{ steps.init.outcome }}')} |
+            | Terraform Validation | ${icon('${{ steps.validate.outcome }}')} |
+            | Checkov security scan | ${icon('${{ steps.checkov.outcome }}')} |
+            | Infracost | ${icon('${{ steps.infracost.outcome }}')} |
+            | Terraform Plan | ${pending ? '⏳ en attente du déploiement du network' : icon('${{ steps.plan.outcome }}')} |
+
+            **Règles Checkov en échec :**
+            ${failed ? '```\n' + failed + '\n```' : 'aucune'}
+
+            <details><summary>Show Plan</summary>
+
+            \`\`\`terraform
+            ${plan}
+            \`\`\`
+
+            </details>
+
+            *Déclenché par @${{ github.actor }}, commit ${{ github.event.pull_request.head.sha }}*`
+              .split('\n').map(l => l.replace(/^            /, '')).join('\n');
+
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, per_page: 100,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner: context.repo.owner, repo: context.repo.repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: context.issue.number, body });
+            }
+
+      # 4. Le job devient rouge si un contrôle a échoué
+      - name: Échec si une étape a échoué
+        if: >-
+          steps.fmt.outcome != 'success' || steps.init.outcome != 'success' ||
+          steps.validate.outcome != 'success' || steps.checkov.outcome != 'success' ||
+          steps.infracost.outcome != 'success' || steps.plan.outcome != 'success'
+        run: |
+          echo "fmt=${{ steps.fmt.outcome }} init=${{ steps.init.outcome }} validate=${{ steps.validate.outcome }}"
+          echo "checkov=${{ steps.checkov.outcome }} infracost=${{ steps.infracost.outcome }} plan=${{ steps.plan.outcome }}"
+          exit 1
+
+      # 5. Feu vert pour l'application du même environnement (seulement si tout a réussi)
+      - name: Feu vert network
+        if: inputs.component == 'network'
+        working-directory: .
+        run: echo ok > "$RUNNER_TEMP/network-ok.txt"
+      - name: Publier le feu vert network
+        if: inputs.component == 'network'
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-ok-${{ inputs.environment }}
+          path: ${{ runner.temp }}/network-ok.txt
+          retention-days: 1
