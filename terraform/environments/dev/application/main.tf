@@ -10,11 +10,6 @@ data "terraform_remote_state" "network" {
     key    = "network/terraform.tfstate"
     region = var.region
   }
-
-  defaults = {
-    vpc_id            = "vpc-pas-encore-deploye"
-    public_subnet_ids = ["subnet-pas-encore-deploye"]
-  }
 }
 
 module "application" {

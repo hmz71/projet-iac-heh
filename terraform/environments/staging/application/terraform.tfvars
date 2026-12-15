@@ -1,5 +1,0 @@
-project       = "heh"
-env           = "staging"
-region        = "us-east-1"
-instance_type = "t3.small"
-state_bucket  = "heh-tfstate-staging-hmz71"
